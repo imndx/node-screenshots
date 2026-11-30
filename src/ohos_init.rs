@@ -1,16 +1,16 @@
-/// OHOS-specific initialiser — libelectron.so namespace fix + dlopen override.
-///
-/// On OHOS the dynamic linker uses namespace isolation: dlopen("libelectron.so")
-/// fails from inside our .node because the app lib dir is not on the default
-/// search path. The C shim then falls back to dlsym(RTLD_DEFAULT, "napi_*"),
-/// which finds libace_napi.z.so (ArkTS) instead of Electron's V8 napi → crash.
-///
-/// Fix:
-/// 1. .init_array constructor finds libelectron.so via /proc/self/maps and
-///    loads it with its full absolute path before any napi_* call happens.
-/// 2. Local dlopen override intercepts the shim's dlopen("libelectron.so") and
-///    returns the pre-loaded handle. -Bsymbolic-functions makes all dlopen
-///    calls within our .so go directly to this override (no PLT).
+//! OHOS-specific initialiser — libelectron.so namespace fix + dlopen override.
+//!
+//! On OHOS the dynamic linker uses namespace isolation: dlopen("libelectron.so")
+//! fails from inside our .node because the app lib dir is not on the default
+//! search path. The C shim then falls back to dlsym(RTLD_DEFAULT, "napi_*"),
+//! which finds libace_napi.z.so (ArkTS) instead of Electron's V8 napi → crash.
+//!
+//! Fix:
+//! 1. .init_array constructor finds libelectron.so via /proc/self/maps and
+//!    loads it with its full absolute path before any napi_* call happens.
+//! 2. Local dlopen override intercepts the shim's dlopen("libelectron.so") and
+//!    returns the pre-loaded handle. -Bsymbolic-functions makes all dlopen
+//!    calls within our .so go directly to this override (no PLT).
 
 use std::ffi::{CStr, CString};
 use std::io::Write;
@@ -38,12 +38,16 @@ static REAL_DLOPEN: OnceLock<usize> = OnceLock::new();
 static _OHOS_INIT: extern "C" fn() = ohos_init;
 
 extern "C" fn ohos_init() {
-  // Write diagnostics to a file — eprintln! does not reach hilog on OHOS.
-  let mut log = std::fs::OpenOptions::new()
-    .create(true)
-    .append(true)
-    .open("/data/storage/el1/base/nscr.log")
-    .ok();
+  // Write diagnostics to a file only when NSCR_DEBUG is set — eprintln! does not reach hilog on OHOS.
+  let mut log = if std::env::var_os("NSCR_DEBUG").is_some() {
+    std::fs::OpenOptions::new()
+      .create(true)
+      .append(true)
+      .open("/data/storage/el1/base/nscr.log")
+      .ok()
+  } else {
+    None
+  };
   macro_rules! L {
     ($($t:tt)*) => {
       if let Some(f) = log.as_mut() { let _ = writeln!(f, $($t)*); }
@@ -57,7 +61,7 @@ extern "C" fn ohos_init() {
     // Our dlopen override is marked "local" in the version script, so it is
     // NOT in .dynsym. dlsym(RTLD_DEFAULT, "dlopen") therefore finds the
     // system libc dlopen, not our override.
-    let real_ptr = dlsym(RTLD_DEFAULT, b"dlopen\0".as_ptr() as _);
+    let real_ptr = dlsym(RTLD_DEFAULT, c"dlopen".as_ptr());
     L!("ohos_init: real dlopen = {:p}", real_ptr);
     if real_ptr.is_null() {
       L!("ohos_init: RTLD_DEFAULT dlopen not found — aborting");
@@ -102,10 +106,7 @@ extern "C" fn ohos_init() {
     // This succeeds when the library IS loaded in our namespace but cannot be
     // found by name for a fresh open.
     let h = if h.is_null() {
-      let h2 = real_dlopen(
-        b"libelectron.so\0".as_ptr() as _,
-        RTLD_NOLOAD | RTLD_LAZY,
-      );
+      let h2 = real_dlopen(c"libelectron.so".as_ptr(), RTLD_NOLOAD | RTLD_LAZY);
       L!("ohos_init: RTLD_NOLOAD fallback = {:p}", h2);
       h2
     } else {
@@ -118,7 +119,7 @@ extern "C" fn ohos_init() {
     }
 
     // Verify we got Electron's napi, not libace_napi.z.so.
-    let sym = dlsym(h, b"napi_create_string_utf8\0".as_ptr() as _);
+    let sym = dlsym(h, c"napi_create_string_utf8".as_ptr());
     L!("ohos_init: handle={:p} napi_create_string_utf8={:p}", h, sym);
 
     let _ = ELECTRON_HANDLE.set(h as usize);
@@ -159,7 +160,7 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_
     Some(p) => p,
     None => {
       // ohos_init hasn't run yet: get real dlopen via RTLD_DEFAULT.
-      let p = dlsym(RTLD_DEFAULT, b"dlopen\0".as_ptr() as _);
+      let p = dlsym(RTLD_DEFAULT, c"dlopen".as_ptr());
       if p.is_null() {
         return std::ptr::null_mut();
       }
